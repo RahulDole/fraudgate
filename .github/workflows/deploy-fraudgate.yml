@@ -1,0 +1,164 @@
+name: FraudGate CI/CD
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    outputs:
+      short_sha: ${{ steps.meta.outputs.short_sha }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Compute short commit SHA
+        id: meta
+        run: |
+          SHORT_SHA="${GITHUB_SHA::7}"
+          echo "short_sha=${SHORT_SHA}" >> "$GITHUB_OUTPUT"
+          echo "Computed short SHA: ${SHORT_SHA}"
+
+      - name: Build Docker image
+        run: |
+          docker build \
+            --build-arg BUILD_SHA="${{ steps.meta.outputs.short_sha }}" \
+            -t "fraudgate-api:${{ steps.meta.outputs.short_sha }}" \
+            .
+
+      - name: Smoke test container /health
+        run: |
+          docker run -d --name fraudgate-test -p 8000:8000 "fraudgate-api:${{ steps.meta.outputs.short_sha }}"
+          trap 'docker rm -f fraudgate-test || true' EXIT
+
+          for i in $(seq 1 30); do
+            if curl -fsS http://localhost:8000/health; then
+              echo ""
+              echo "Health check passed!"
+              exit 0
+            fi
+            sleep 1
+          done
+
+          echo "Container failed to become healthy within 30s"
+          docker logs fraudgate-test
+          exit 1
+
+      - name: Save Docker image to tar
+        run: |
+          docker save "fraudgate-api:${{ steps.meta.outputs.short_sha }}" -o fraudgate-api.tar
+
+      - name: Upload built image artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: fraudgate-image
+          path: fraudgate-api.tar
+          retention-days: 1
+
+  push:
+    needs: build
+    runs-on: ubuntu-latest
+    outputs:
+      image_uri: ${{ steps.push_ecr.outputs.image_uri }}
+    steps:
+      - name: Download built image artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: fraudgate-image
+
+      - name: Load Docker image from tar
+        run: |
+          docker load -i fraudgate-api.tar
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ secrets.AWS_REGION }}
+
+      - name: Login to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Tag and push image to ECR
+        id: push_ecr
+        env:
+          ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+          ECR_REPOSITORY: fraudgate-api
+          IMAGE_TAG: ${{ needs.build.outputs.short_sha }}
+        run: |
+          IMAGE_URI="${ECR_REGISTRY}/${ECR_REPOSITORY}:${IMAGE_TAG}"
+          docker tag "fraudgate-api:${IMAGE_TAG}" "${IMAGE_URI}"
+          docker push "${IMAGE_URI}"
+          echo "image_uri=${IMAGE_URI}" >> "$GITHUB_OUTPUT"
+
+  deploy:
+    needs: push
+    runs-on: ubuntu-latest
+    steps:
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ secrets.AWS_REGION }}
+
+      - name: Register new task definition revision
+        id: task_def
+        env:
+          IMAGE_URI: ${{ needs.push.outputs.image_uri }}
+        run: |
+          aws ecs describe-task-definition \
+            --task-definition fraudgate-task \
+            --query 'taskDefinition' > current-task-def.json
+
+          python3 -c '
+          import json, os
+
+          with open("current-task-def.json") as f:
+              td = json.load(f)
+
+          for c in td["containerDefinitions"]:
+              if c["name"] == "fraudgate-api":
+                  c["image"] = os.environ["IMAGE_URI"]
+
+          allowed_keys = [
+              "family", "taskRoleArn", "executionRoleArn", "networkMode",
+              "containerDefinitions", "volumes", "placementConstraints",
+              "requiresCompatibilities", "cpu", "memory", "runtimePlatform",
+              "ephemeralStorage"
+          ]
+          new_td = {k: td[k] for k in allowed_keys if k in td and td[k] is not None}
+
+          with open("new-task-def.json", "w") as f:
+              json.dump(new_td, f, indent=2)
+          '
+
+          NEW_REVISION_ARN=$(aws ecs register-task-definition \
+            --cli-input-json file://new-task-def.json \
+            --query 'taskDefinition.taskDefinitionArn' \
+            --output text)
+          echo "Registered: ${NEW_REVISION_ARN}"
+          echo "task_def_arn=${NEW_REVISION_ARN}" >> "$GITHUB_OUTPUT"
+
+      - name: Update ECS service and wait for stability
+        run: |
+          aws ecs update-service \
+            --cluster fraudgate-cluster \
+            --service fraudgate-service \
+            --task-definition "${{ steps.task_def.outputs.task_def_arn }}" \
+            --desired-count 1 \
+            --force-new-deployment
+
+          aws ecs wait services-stable \
+            --cluster fraudgate-cluster \
+            --services fraudgate-service
+
+          aws ecs describe-services \
+            --cluster fraudgate-cluster \
+            --services fraudgate-service \
+            --query 'services[0].{desired:desiredCount,running:runningCount,taskDef:taskDefinition}'
